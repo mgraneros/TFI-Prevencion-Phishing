@@ -2,13 +2,17 @@ package com.tfi.tecladoseguro
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.media.AudioManager
 import android.view.HapticFeedbackConstants
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.TextView
 
 class ServicioTeclado : InputMethodService() {
@@ -20,8 +24,12 @@ class ServicioTeclado : InputMethodService() {
     private var isCaps = false
     private var isCapsLocked = false
     private var isNumericMode = false
+    private lateinit var listaBotonesNumeros: List<Button>
     private lateinit var listaBotonesLetras: List<Button>
     private var palabraActual = StringBuilder()
+
+    // Globito flotante para selección de tildes
+    private var popupTildes: PopupWindow? = null
 
     // Evita volver a disparar la alerta sobre el mismo texto pegado si el usuario solo mueve el cursor
     private var ultimoTextoPegadoEvaluado = ""
@@ -32,16 +40,17 @@ class ServicioTeclado : InputMethodService() {
     // Bandera para mantener fija la alerta si hay una llamada sospechosa en curso
     private var alertaVishingActiva = false
 
-    // Listas de paquetes sensibles para detección de Vishing (llamada en curso)
+    // Apps de acceso remoto (riesgo crítico en llamada)
     private val appsAccesoRemoto = setOf(
         "com.anydesk.anydeskandroid",
         "com.teamviewer.teamviewer.market.mobile",
         "com.teamviewer.quicksupport.market"
     )
 
-    private val appsSensibles = setOf(
-        // Billeteras y Bancos (Argentina)
+    // Apps financieras y de pago legítimas (Whitelist cuando NO hay llamada en curso)
+    private val appsFinancieras = setOf(
         "com.mercadopago.wallet",
+        "com.mercadolibre",
         "com.playdigital.modo",
         "ar.com.bapro.cuentadni",
         "ar.com.bancar.uala",
@@ -53,9 +62,14 @@ class ServicioTeclado : InputMethodService() {
         "ar.com.bna.plus",
         "com.naranjax.app",
         "com.personal.pay",
-        // Mensajería y Correo
+        "com.paypal.android.p2pmobile"
+    )
+
+    // Apps de mensajería y correo (riesgo de filtración de datos y Vishing)
+    private val appsMensajeria = setOf(
         "com.whatsapp",
         "com.whatsapp.w4b",
+        "org.telegram.messenger",
         "com.google.android.gm",
         "com.microsoft.office.outlook"
     )
@@ -66,18 +80,38 @@ class ServicioTeclado : InputMethodService() {
         "z", "x", "c", "v", "b", "n", "m"
     )
 
-    private val caracteresNumericos = listOf(
-        "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
-        "@", "#", "$", "%", "&", "-", "+", "(", ")", "/",
-        "*", "\"", "'", ":", ";", "!", "?"
+    // Símbolos al tocar ?123 (los números quedan fijos en la fila superior)
+    private val caracteresSimbolos = listOf(
+        "@", "#", "$", "_", "&", "-", "+", "(", ")", "/",
+        "*", "\"", "'", ":", ";", "!", "?", "¡", "¿", "%",
+        "=", "\\", "<", ">", "[", "]", "~"
+    )
+
+    // Opciones de tildes para el globito flotante al mantener presionada una vocal
+    private val mapaTildes = mapOf(
+        "a" to listOf("á"),
+        "e" to listOf("é"),
+        "i" to listOf("í"),
+        "o" to listOf("ó"),
+        "u" to listOf("ú", "ü")
     )
 
     override fun onCreate() {
         super.onCreate()
         gestorPrivacidad = GestorPrivacidad(this)
         gestorConfig = GestorConfiguracion(this)
-        // Guardamos el tamaño que tiene el teclado al nacer
         tamanoActualAplicado = gestorConfig.obtenerTamanoTeclado()
+    }
+
+    // Verifica si la app actual es una billetera, banco o app de pago legítima
+    private fun esAppFinancieraLegitima(packageName: String?): Boolean {
+        val pkg = packageName?.lowercase() ?: return false
+        return appsFinancieras.contains(pkg) ||
+                pkg.contains("banco") ||
+                pkg.contains("bank") ||
+                pkg.contains("wallet") ||
+                pkg.contains("pay") ||
+                pkg.contains("pago")
     }
 
     // Detecta llamadas telefónicas tradicionales y llamadas VoIP (WhatsApp, Telegram, Meet)
@@ -94,10 +128,7 @@ class ServicioTeclado : InputMethodService() {
         val pkg = packageName?.lowercase() ?: ""
         if (hayLlamadaEnCurso() && pkg.isNotEmpty()) {
             val esAccesoRemoto = appsAccesoRemoto.contains(pkg) || pkg.contains("anydesk") || pkg.contains("teamviewer")
-            val esAppSensible = appsSensibles.contains(pkg) ||
-                    pkg.contains("banco") ||
-                    pkg.contains("bank") ||
-                    pkg.contains("wallet")
+            val esAppSensible = esAppFinancieraLegitima(pkg) || appsMensajeria.contains(pkg)
 
             when {
                 esAccesoRemoto -> {
@@ -125,22 +156,94 @@ class ServicioTeclado : InputMethodService() {
         }
     }
 
+    // Muestra un globito flotante encima de la tecla con las vocales acentuadas
+    private fun mostrarPopupTildes(botonAncla: Button, opciones: List<String>) {
+        popupTildes?.dismiss()
+
+        val density = resources.displayMetrics.density
+        val padPx = (6 * density).toInt()
+        val btnSizePx = (48 * density).toInt()
+
+        val contenedor = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(padPx, padPx, padPx, padPx)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0A1929"))
+                setStroke((2 * density).toInt(), Color.parseColor("#00E676"))
+                cornerRadius = 12 * density
+            }
+        }
+
+        for (opcion in opciones) {
+            val textoOpcion = if (isCaps) opcion.uppercase() else opcion
+            val btnOpcion = Button(this).apply {
+                text = textoOpcion
+                textSize = 22f
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.TRANSPARENT)
+                setPadding(0, 0, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(btnSizePx, btnSizePx)
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    currentInputConnection?.commitText(textoOpcion, 1)
+                    palabraActual.append(textoOpcion)
+
+                    if (palabraActual.length > 150) {
+                        palabraActual.delete(0, palabraActual.length - 150)
+                    }
+
+                    if (isCaps && !isCapsLocked) {
+                        isCaps = false
+                        actualizarTextosBotones()
+                    }
+
+                    evaluarTextoEscrito(palabraActual.toString())
+                    popupTildes?.dismiss()
+                }
+            }
+            contenedor.addView(btnOpcion)
+        }
+
+        contenedor.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+
+        val popup = PopupWindow(
+            contenedor,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            false // Importante: no robar el foco al campo de texto
+        ).apply {
+            isOutsideTouchable = true
+            elevation = 12 * density
+        }
+
+        val xOff = (botonAncla.width - contenedor.measuredWidth) / 2
+        val yOff = -(botonAncla.height + contenedor.measuredHeight + (8 * density).toInt())
+        popup.showAsDropDown(botonAncla, xOff, yOff)
+        popupTildes = popup
+    }
+
     // Este método se ejecuta cada vez que el teclado "aparece" en la pantalla
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        popupTildes?.dismiss()
         palabraActual.clear()
         ultimoTextoPegadoEvaluado = ""
 
         val nuevoTamano = gestorConfig.obtenerTamanoTeclado()
-        // Si el tamaño guardado es diferente al que tenemos dibujado...
         if (nuevoTamano != tamanoActualAplicado) {
             tamanoActualAplicado = nuevoTamano
-            // Forzamos a Android a descartar el caché y redibujar el teclado completo
             setInputView(onCreateInputView())
         }
 
-        // Evaluamos riesgo de Vishing al abrir el teclado
         verificarRiesgoVishing(info?.packageName)
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        popupTildes?.dismiss()
+        super.onFinishInputView(finishingInput)
     }
 
     // Detecta cuando el usuario pega texto (ej. CBU o tarjeta) en WhatsApp u otra app
@@ -165,6 +268,12 @@ class ServicioTeclado : InputMethodService() {
     }
 
     fun evaluarTextoEscrito(textoIngresado: String) {
+        // Si está operando en una app financiera legítima y NO hay llamada de Vishing, permitimos operar con normalidad
+        val paqueteActual = currentInputEditorInfo?.packageName
+        if (esAppFinancieraLegitima(paqueteActual) && !alertaVishingActiva) {
+            return
+        }
+
         if (textoIngresado.isNotBlank()) {
             val riesgoDetectado = gestorPrivacidad.procesarTexto(textoIngresado)
 
@@ -183,14 +292,10 @@ class ServicioTeclado : InputMethodService() {
                 barraAlertaDlp.text = "⚠️ BLOQUEADO: $riesgoDetectado SENSIBLE"
                 barraAlertaDlp.visibility = View.VISIBLE
 
-                // Vibración fuerte de alerta si detecta peligro
                 barraAlertaDlp.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-
-                // Limpiamos el buffer para que la misma alerta no se dispare en cada tecla siguiente
                 palabraActual.clear()
 
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                    // Si sigue en llamada sospechosa, restauramos el aviso de Vishing en lugar de ocultar la barra
                     if (alertaVishingActiva) {
                         verificarRiesgoVishing(currentInputEditorInfo?.packageName)
                     } else {
@@ -207,6 +312,30 @@ class ServicioTeclado : InputMethodService() {
         barraAlertaDlp = vista.findViewById(R.id.barraAlertaDlp)
         indicadorCapsLock = vista.findViewById(R.id.indicadorCapsLock)
 
+        // Fila 0: Números fijos superiores
+        val botonesNumerosIds = listOf(
+            R.id.btn1, R.id.btn2, R.id.btn3, R.id.btn4, R.id.btn5,
+            R.id.btn6, R.id.btn7, R.id.btn8, R.id.btn9, R.id.btn0
+        )
+        listaBotonesNumeros = botonesNumerosIds.map { vista.findViewById<Button>(it) }
+
+        for (botonNum in listaBotonesNumeros) {
+            botonNum.setOnClickListener {
+                popupTildes?.dismiss()
+                botonNum.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                val numero = botonNum.text.toString()
+                currentInputConnection?.commitText(numero, 1)
+                palabraActual.append(numero)
+
+                if (palabraActual.length > 150) {
+                    palabraActual.delete(0, palabraActual.length - 150)
+                }
+
+                evaluarTextoEscrito(palabraActual.toString())
+            }
+        }
+
+        // Filas 1, 2 y 3: Letras / Símbolos
         val botonesLetrasIds = listOf(
             R.id.btnQ, R.id.btnW, R.id.btnE, R.id.btnR, R.id.btnT, R.id.btnY, R.id.btnU, R.id.btnI, R.id.btnO, R.id.btnP,
             R.id.btnA, R.id.btnS, R.id.btnD, R.id.btnF, R.id.btnG, R.id.btnH, R.id.btnJ, R.id.btnK, R.id.btnL, R.id.btnEnie,
@@ -217,7 +346,7 @@ class ServicioTeclado : InputMethodService() {
 
         for (boton in listaBotonesLetras) {
             boton.setOnClickListener {
-                // Vibración sutil al tocar la tecla
+                popupTildes?.dismiss()
                 boton.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
 
                 val textoAEscribir = boton.text.toString()
@@ -236,11 +365,26 @@ class ServicioTeclado : InputMethodService() {
 
                 evaluarTextoEscrito(palabraActual.toString())
             }
+
+            // Pulsación larga en vocales: abre el globito flotante con las opciones con tilde
+            boton.setOnLongClickListener {
+                if (!isNumericMode) {
+                    val letraBase = boton.text.toString().lowercase()
+                    val opciones = mapaTildes[letraBase]
+                    if (opciones != null) {
+                        boton.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        mostrarPopupTildes(boton, opciones)
+                        return@setOnLongClickListener true
+                    }
+                }
+                false
+            }
         }
 
         actualizarTextosBotones()
 
         vista.findViewById<Button>(R.id.btnComa).setOnClickListener {
+            popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             currentInputConnection?.commitText(",", 1)
             palabraActual.append(",")
@@ -248,6 +392,7 @@ class ServicioTeclado : InputMethodService() {
         }
 
         vista.findViewById<Button>(R.id.btnPunto).setOnClickListener {
+            popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             currentInputConnection?.commitText(".", 1)
             palabraActual.append(".")
@@ -255,6 +400,7 @@ class ServicioTeclado : InputMethodService() {
         }
 
         vista.findViewById<Button>(R.id.btnEspacio).setOnClickListener {
+            popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             currentInputConnection?.commitText(" ", 1)
             palabraActual.append(" ")
@@ -287,6 +433,7 @@ class ServicioTeclado : InputMethodService() {
         btnBorrar.setOnTouchListener { v, event ->
             when (event.action) {
                 android.view.MotionEvent.ACTION_DOWN -> {
+                    popupTildes?.dismiss()
                     v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     borrando = true
                     handlerBorrado.post(accionBorrar)
@@ -303,6 +450,7 @@ class ServicioTeclado : InputMethodService() {
 
         val btnEnter = vista.findViewById<ImageButton>(R.id.btnEnter)
         btnEnter.setOnClickListener {
+            popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             currentInputConnection?.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))
             currentInputConnection?.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER))
@@ -313,6 +461,7 @@ class ServicioTeclado : InputMethodService() {
 
         val btnMayus = vista.findViewById<ImageButton>(R.id.btnMayus)
         btnMayus.setOnClickListener {
+            popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             if (isCapsLocked) {
                 isCapsLocked = false
@@ -323,6 +472,7 @@ class ServicioTeclado : InputMethodService() {
             actualizarTextosBotones()
         }
         btnMayus.setOnLongClickListener {
+            popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             isCapsLocked = true
             isCaps = true
@@ -332,6 +482,7 @@ class ServicioTeclado : InputMethodService() {
 
         val btnSimbolos = vista.findViewById<Button>(R.id.btnSimbolos)
         btnSimbolos.setOnClickListener {
+            popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             isNumericMode = !isNumericMode
             btnSimbolos.text = if (isNumericMode) "ABC" else "?123"
@@ -351,14 +502,12 @@ class ServicioTeclado : InputMethodService() {
     private fun aplicarTamanoDinamico(vista: View, btnBorrar: View, btnEnter: View, btnMayus: View, btnSimbolos: View) {
         val tamanoSeleccionado = gestorConfig.obtenerTamanoTeclado()
 
-        // Ajustamos la altura de la caja (DP)
         val alturaDp = when (tamanoSeleccionado) {
-            "Grande" -> 60f
-            "Extra Grande" -> 75f
-            else -> 45f // Normal
+            "Grande" -> 56f
+            "Extra Grande" -> 68f
+            else -> 44f // Normal
         }
 
-        // Ajustamos el tamaño de la letra para que acompañe el crecimiento
         val tamanoFuenteSp = when (tamanoSeleccionado) {
             "Grande" -> 20f
             "Extra Grande" -> 24f
@@ -366,6 +515,14 @@ class ServicioTeclado : InputMethodService() {
         }
 
         val alturaPx = (alturaDp * resources.displayMetrics.density).toInt()
+        val alturaNumerosPx = ((alturaDp * 0.85f) * resources.displayMetrics.density).toInt()
+
+        for (botonNum in listaBotonesNumeros) {
+            botonNum.layoutParams = botonNum.layoutParams.apply {
+                height = alturaNumerosPx
+            }
+            botonNum.textSize = tamanoFuenteSp - 1f
+        }
 
         val todosLosBotones = listaBotonesLetras.toMutableList<View>()
         todosLosBotones.addAll(listOf(
@@ -379,7 +536,6 @@ class ServicioTeclado : InputMethodService() {
             boton.layoutParams = boton.layoutParams.apply {
                 height = alturaPx
             }
-            // Si es un botón con texto (letras, coma, punto), le agrandamos la fuente
             if (boton is Button) {
                 boton.textSize = tamanoFuenteSp
             }
@@ -389,7 +545,7 @@ class ServicioTeclado : InputMethodService() {
     private fun actualizarTextosBotones() {
         for ((index, boton) in listaBotonesLetras.withIndex()) {
             if (isNumericMode) {
-                boton.text = caracteresNumericos[index]
+                boton.text = caracteresSimbolos[index]
             } else {
                 val letra = letrasQwerty[index]
                 boton.text = if (isCaps) letra.uppercase() else letra.lowercase()
