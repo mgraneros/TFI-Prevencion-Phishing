@@ -361,6 +361,29 @@ Se actualizó app/build.gradle.kts a versionCode = 6 / versionName = "1.5".
 
 Se generó el App Bundle firmado (app-release.aab), se publicó en Prueba interna de Google Play Console y se sincronizó el repositorio en GitHub.
 
+Pruebas Pentest:
+
+1. REMEDIACIÓN PENTEST — PRUEBAS 01, 02 y 03 (OWASP MASVS-STORAGE-2 / PLATFORM)
+- AndroidManifest.xml: Se modificó android:allowBackup="true" a "false" para bloquear copias de seguridad automáticas y extracciones vía ADB.
+- res/xml/backup_rules.xml: Se reemplazó la etiqueta vacía por exclusiones explícitas (<exclude>) para todos los dominios locales (root, file, database, sharedpref, external).
+- res/xml/data_extraction_rules.xml: Se agregaron bloques <cloud-backup> y <device-transfer> excluyendo todos los dominios locales para Android 12+.
+
+2. REMEDIACIÓN PENTEST — PRUEBA 04 (OWASP MASVS-RESILIENCE)
+- app/build.gradle.kts: Se activó R8 en buildTypes.release (isMinifyEnabled = true, isShrinkResources = true) reemplazando el bloque optimization desactivado.
+- app/proguard-rules.pro: Se creó el archivo de reglas para proteger la estructura de RoomDatabase durante la ofuscación y eliminar registros android.util.Log en producción.
+- Impacto medido: El tamaño del paquete compilado se redujo de ~5 MB a menos de 2 MB por eliminación de código y recursos no utilizados.
+
+3. REMEDIACIÓN PENTEST — PRUEBAS 05 y 06 (OWASP MASVS-STORAGE / PLATFORM)
+- ServicioTeclado.kt (Campos de contraseña): Se implementó esCampoContrasena(EditorInfo) validando TYPE_TEXT_VARIATION_PASSWORD, WEB_PASSWORD, VISIBLE_PASSWORD y NUMBER_VARIATION_PASSWORD. En campos de contraseña se desactiva el buffer palabraActual, onUpdateSelection y el motor DLP.
+- ServicioTeclado.kt (Ciclo de vida y RAM): Se implementó limpiarBuffersMemoria() invocado en onStartInputView, onFinishInputView y onWindowHidden para vaciar palabraActual y reiniciar el estado al ocultar el teclado o bloquear la pantalla.
+- ServicioTeclado.kt (Portapapeles): Se reemplazó ultimoTextoPegadoEvaluado (String inmutable en Heap) por ultimoHashTextoPegado (Int / hashCode).
+- ServicioTeclado.kt (Anti-bypass DLP): Se actualizó evaluarTextoEscrito para borrar hacia ambos lados del cursor mediante deleteSurroundingText(antesLen, despuesLen) y se resincronizó palabraActual en onUpdateSelection.
+
+4. DOCUMENTACIÓN, COMPILACIÓN Y DESPLIEGUE
+- Se redactaron las respuestas y evidencias técnicas de remediación para las Pruebas 01 a 06 del informe de tesis (TFI).
+- Se incrementó versionCode = 7 y versionName = "1.6", generando el App Bundle (.aab) firmado en modo release.
+- Se publicó la actualización 7 (1.6) en Prueba Interna de Google Play Console con notas de versión actualizadas.
+- Se sincronizaron los cambios con el repositorio en GitHub.
 
 
 
