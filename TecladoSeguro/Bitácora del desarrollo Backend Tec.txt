@@ -337,6 +337,30 @@ Versión 4 (1.3): Validada localmente, compilada (app-release.aab), publicada en
 
 Versión 5 (1.4): Validado el bloqueo activo en dispositivo físico, actualizado app/build.gradle.kts (versionCode = 5, versionName = "1.4"), publicado el nuevo .aab en Prueba interna y sincronizado en GitHub.
 
+Fase 17:
+
+Proyecto: Teclado Seguro (TFI — Grupo 13, UNSO)
+
+1. Corrección de bloqueo en apps de pago reales (Whitelist)
+Se separaron las aplicaciones monitoreadas en ServicioTeclado.kt en appsFinancieras (bancos, billeteras y plataformas de pago legítimas) y appsMensajeria (WhatsApp, Telegram, correo).
+
+Se implementó esAppFinancieraLegitima(...) y un filtro previo en evaluarTextoEscrito(...): si el usuario opera en una app financiera legítima y no existe una llamada de Vishing activa, el teclado permite ingresar datos normalmente sin borrar el campo ni disparar alertas.
+
+2. Rediseño de teclado: fila fija de números y vista de símbolos
+Se agregó la Fila 0 fija de números (1 al 0) en la parte superior de vista_teclado.xml, conectada al motor DLP y al ajuste dinámico de tamaños en ServicioTeclado.kt.
+
+Se reorganizó la vista ?123 (caracteresSimbolos) para mostrar exclusivamente símbolos en las 3 filas principales, aprovechando que los números permanecen siempre visibles arriba.
+
+3. Soporte de tildes con menú flotante
+Se implementó un PopupWindow flotante (mostrarPopupTildes) al mantener presionada cualquier vocal (a, e, i, o, u), mostrando las opciones acentuadas (á, é, í, ó, ú, ü) sobre la tecla con el mismo estilo visual del teclado y respetando mayúsculas/minúsculas.
+
+4. Lanzamiento y sincronización (v1.5)
+Se validaron las mejoras localmente en dispositivo físico.
+
+Se actualizó app/build.gradle.kts a versionCode = 6 / versionName = "1.5".
+
+Se generó el App Bundle firmado (app-release.aab), se publicó en Prueba interna de Google Play Console y se sincronizó el repositorio en GitHub.
+
 
 
 

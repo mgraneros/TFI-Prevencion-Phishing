@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.media.AudioManager
+import android.text.InputType
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
@@ -31,8 +32,11 @@ class ServicioTeclado : InputMethodService() {
     // Globito flotante para selección de tildes
     private var popupTildes: PopupWindow? = null
 
-    // Evita volver a disparar la alerta sobre el mismo texto pegado si el usuario solo mueve el cursor
-    private var ultimoTextoPegadoEvaluado = ""
+    // Guardamos solo el hash (Int) en lugar de un String inmutable para no retener texto pegado en el Heap
+    private var ultimoHashTextoPegado = 0
+
+    // Bandera para desactivar buffer y motor DLP en campos de contraseña
+    private var esContrasenaActiva = false
 
     // Variable para detectar si el usuario cambió el tamaño en la app
     private var tamanoActualAplicado = ""
@@ -101,6 +105,29 @@ class ServicioTeclado : InputMethodService() {
         gestorPrivacidad = GestorPrivacidad(this)
         gestorConfig = GestorConfiguracion(this)
         tamanoActualAplicado = gestorConfig.obtenerTamanoTeclado()
+    }
+
+    // Limpia explícitamente los buffers en memoria
+    private fun limpiarBuffersMemoria() {
+        palabraActual.setLength(0)
+        ultimoHashTextoPegado = 0
+    }
+
+    // Detecta si el campo de entrada actual es una contraseña (texto, web o PIN numérico)
+    private fun esCampoContrasena(info: EditorInfo?): Boolean {
+        val inputType = info?.inputType ?: return false
+        val clase = inputType and InputType.TYPE_MASK_CLASS
+        val variacion = inputType and InputType.TYPE_MASK_VARIATION
+
+        val esTextoPass = clase == InputType.TYPE_CLASS_TEXT && (
+                variacion == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                        variacion == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                        variacion == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                )
+        val esNumeroPass = clase == InputType.TYPE_CLASS_NUMBER &&
+                variacion == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+
+        return esTextoPass || esNumeroPass
     }
 
     // Verifica si la app actual es una billetera, banco o app de pago legítima
@@ -186,10 +213,13 @@ class ServicioTeclado : InputMethodService() {
                 setOnClickListener {
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     currentInputConnection?.commitText(textoOpcion, 1)
-                    palabraActual.append(textoOpcion)
 
-                    if (palabraActual.length > 150) {
-                        palabraActual.delete(0, palabraActual.length - 150)
+                    if (!esContrasenaActiva) {
+                        palabraActual.append(textoOpcion)
+                        if (palabraActual.length > 150) {
+                            palabraActual.delete(0, palabraActual.length - 150)
+                        }
+                        evaluarTextoEscrito(palabraActual.toString())
                     }
 
                     if (isCaps && !isCapsLocked) {
@@ -197,7 +227,6 @@ class ServicioTeclado : InputMethodService() {
                         actualizarTextosBotones()
                     }
 
-                    evaluarTextoEscrito(palabraActual.toString())
                     popupTildes?.dismiss()
                 }
             }
@@ -213,7 +242,7 @@ class ServicioTeclado : InputMethodService() {
             contenedor,
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-            false // Importante: no robar el foco al campo de texto
+            false
         ).apply {
             isOutsideTouchable = true
             elevation = 12 * density
@@ -229,8 +258,8 @@ class ServicioTeclado : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         popupTildes?.dismiss()
-        palabraActual.clear()
-        ultimoTextoPegadoEvaluado = ""
+        limpiarBuffersMemoria()
+        esContrasenaActiva = esCampoContrasena(info)
 
         val nuevoTamano = gestorConfig.obtenerTamanoTeclado()
         if (nuevoTamano != tamanoActualAplicado) {
@@ -241,12 +270,23 @@ class ServicioTeclado : InputMethodService() {
         verificarRiesgoVishing(info?.packageName)
     }
 
+    // Limpieza inmediata de memoria al cerrar el teclado o perder foco
     override fun onFinishInputView(finishingInput: Boolean) {
         popupTildes?.dismiss()
+        limpiarBuffersMemoria()
+        esContrasenaActiva = false
         super.onFinishInputView(finishingInput)
     }
 
-    // Detecta cuando el usuario pega texto (ej. CBU o tarjeta) en WhatsApp u otra app
+    // Limpieza adicional si se oculta la ventana del teclado o se bloquea la pantalla
+    override fun onWindowHidden() {
+        popupTildes?.dismiss()
+        limpiarBuffersMemoria()
+        esContrasenaActiva = false
+        super.onWindowHidden()
+    }
+
+    // Resincroniza el buffer al mover el cursor/borrar y detecta texto pegado (ej. CBU o tarjeta)
     override fun onUpdateSelection(
         oldSelStart: Int,
         oldSelEnd: Int,
@@ -257,17 +297,30 @@ class ServicioTeclado : InputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
 
+        if (esContrasenaActiva) return
+
+        val textoAntes = currentInputConnection?.getTextBeforeCursor(100, 0)?.toString() ?: ""
+        val textoDespues = currentInputConnection?.getTextAfterCursor(100, 0)?.toString() ?: ""
+        val textoCompleto = textoAntes + textoDespues
+
+        // Resincronizar palabraActual con el contenido real del campo si el cursor se movió o se borró texto
+        palabraActual.setLength(0)
+        palabraActual.append(textoCompleto.takeLast(150))
+
         val saltoCaracteres = newSelStart - oldSelStart
         if (saltoCaracteres > 1 && newSelStart == newSelEnd && oldSelStart >= 0) {
-            val textoAntesCursor = currentInputConnection?.getTextBeforeCursor(100, 0)?.toString() ?: ""
-            if (textoAntesCursor.isNotBlank() && textoAntesCursor != ultimoTextoPegadoEvaluado) {
-                ultimoTextoPegadoEvaluado = textoAntesCursor
-                evaluarTextoEscrito(textoAntesCursor)
+            val hashActual = textoCompleto.hashCode()
+            if (textoCompleto.isNotBlank() && hashActual != ultimoHashTextoPegado) {
+                ultimoHashTextoPegado = hashActual
+                evaluarTextoEscrito(textoCompleto)
             }
         }
     }
 
     fun evaluarTextoEscrito(textoIngresado: String) {
+        // Nunca evaluar ni retener contenido en campos de contraseña
+        if (esContrasenaActiva) return
+
         // Si está operando en una app financiera legítima y NO hay llamada de Vishing, permitimos operar con normalidad
         val paqueteActual = currentInputEditorInfo?.packageName
         if (esAppFinancieraLegitima(paqueteActual) && !alertaVishingActiva) {
@@ -278,14 +331,16 @@ class ServicioTeclado : InputMethodService() {
             val riesgoDetectado = gestorPrivacidad.procesarTexto(textoIngresado)
 
             if (riesgoDetectado != null) {
-                // Bloqueo activo: borramos del campo de texto si es un dato financiero sensible
+                // Bloqueo activo: borramos hacia izquierda Y derecha del cursor para evitar bypass por movimiento de cursor
                 val esDatoSensible = riesgoDetectado.contains("CBU") ||
                         riesgoDetectado.contains("Tarjeta") ||
                         riesgoDetectado.contains("CVV/PIN")
 
                 if (esDatoSensible) {
-                    currentInputConnection?.deleteSurroundingText(textoIngresado.length, 0)
-                    ultimoTextoPegadoEvaluado = ""
+                    val antesLen = currentInputConnection?.getTextBeforeCursor(200, 0)?.length ?: textoIngresado.length
+                    val despuesLen = currentInputConnection?.getTextAfterCursor(200, 0)?.length ?: 0
+                    currentInputConnection?.deleteSurroundingText(antesLen, despuesLen)
+                    ultimoHashTextoPegado = 0
                 }
 
                 barraAlertaDlp.setBackgroundColor(Color.parseColor("#D32F2F")) // Rojo alerta DLP
@@ -293,7 +348,7 @@ class ServicioTeclado : InputMethodService() {
                 barraAlertaDlp.visibility = View.VISIBLE
 
                 barraAlertaDlp.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                palabraActual.clear()
+                palabraActual.setLength(0)
 
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     if (alertaVishingActiva) {
@@ -325,13 +380,14 @@ class ServicioTeclado : InputMethodService() {
                 botonNum.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 val numero = botonNum.text.toString()
                 currentInputConnection?.commitText(numero, 1)
-                palabraActual.append(numero)
 
-                if (palabraActual.length > 150) {
-                    palabraActual.delete(0, palabraActual.length - 150)
+                if (!esContrasenaActiva) {
+                    palabraActual.append(numero)
+                    if (palabraActual.length > 150) {
+                        palabraActual.delete(0, palabraActual.length - 150)
+                    }
+                    evaluarTextoEscrito(palabraActual.toString())
                 }
-
-                evaluarTextoEscrito(palabraActual.toString())
             }
         }
 
@@ -352,18 +408,18 @@ class ServicioTeclado : InputMethodService() {
                 val textoAEscribir = boton.text.toString()
                 currentInputConnection?.commitText(textoAEscribir, 1)
 
-                palabraActual.append(textoAEscribir)
-
-                if (palabraActual.length > 150) {
-                    palabraActual.delete(0, palabraActual.length - 150)
+                if (!esContrasenaActiva) {
+                    palabraActual.append(textoAEscribir)
+                    if (palabraActual.length > 150) {
+                        palabraActual.delete(0, palabraActual.length - 150)
+                    }
+                    evaluarTextoEscrito(palabraActual.toString())
                 }
 
                 if (!isNumericMode && isCaps && !isCapsLocked) {
                     isCaps = false
                     actualizarTextosBotones()
                 }
-
-                evaluarTextoEscrito(palabraActual.toString())
             }
 
             // Pulsación larga en vocales: abre el globito flotante con las opciones con tilde
@@ -387,29 +443,33 @@ class ServicioTeclado : InputMethodService() {
             popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             currentInputConnection?.commitText(",", 1)
-            palabraActual.append(",")
-            evaluarTextoEscrito(palabraActual.toString())
+            if (!esContrasenaActiva) {
+                palabraActual.append(",")
+                evaluarTextoEscrito(palabraActual.toString())
+            }
         }
 
         vista.findViewById<Button>(R.id.btnPunto).setOnClickListener {
             popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             currentInputConnection?.commitText(".", 1)
-            palabraActual.append(".")
-            evaluarTextoEscrito(palabraActual.toString())
+            if (!esContrasenaActiva) {
+                palabraActual.append(".")
+                evaluarTextoEscrito(palabraActual.toString())
+            }
         }
 
         vista.findViewById<Button>(R.id.btnEspacio).setOnClickListener {
             popupTildes?.dismiss()
             it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             currentInputConnection?.commitText(" ", 1)
-            palabraActual.append(" ")
-
-            if (palabraActual.length > 150) {
-                palabraActual.delete(0, palabraActual.length - 150)
+            if (!esContrasenaActiva) {
+                palabraActual.append(" ")
+                if (palabraActual.length > 150) {
+                    palabraActual.delete(0, palabraActual.length - 150)
+                }
+                evaluarTextoEscrito(palabraActual.toString())
             }
-
-            evaluarTextoEscrito(palabraActual.toString())
         }
 
         val btnBorrar = vista.findViewById<ImageButton>(R.id.btnBorrar)
@@ -455,8 +515,10 @@ class ServicioTeclado : InputMethodService() {
             currentInputConnection?.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER))
             currentInputConnection?.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER))
 
-            evaluarTextoEscrito(palabraActual.toString())
-            palabraActual.clear()
+            if (!esContrasenaActiva) {
+                evaluarTextoEscrito(palabraActual.toString())
+            }
+            palabraActual.setLength(0)
         }
 
         val btnMayus = vista.findViewById<ImageButton>(R.id.btnMayus)
