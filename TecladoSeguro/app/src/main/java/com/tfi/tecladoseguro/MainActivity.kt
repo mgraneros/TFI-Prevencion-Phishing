@@ -10,6 +10,8 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Patterns
+import android.view.View
 import android.view.Window
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -18,6 +20,8 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 
@@ -25,22 +29,27 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var gestorConfig: GestorConfiguracion
     private val CODIGO_PERMISO_SMS = 100
+    private var estaAutenticado = false
 
     // Variables para la Tarjeta de Estado del Teclado
     private lateinit var tvEstadoTeclado: TextView
     private lateinit var btnActivarTeclado: Button
+    private lateinit var vistaRaiz: View
+
+    private val REGEX_TELEFONO_ESTRICTA = Regex("^\\+?[0-9\\s\\-()]{7,20}$")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        vistaRaiz = findViewById(android.R.id.content)
+        // Ocultamos la interfaz hasta superar el control de acceso local
+        vistaRaiz.visibility = View.INVISIBLE
+
         // 1. Inicializamos nuestro motor de configuración
         gestorConfig = GestorConfiguracion(this)
 
-        // 2. Lógica de Privacidad y Cumplimiento Normativo (Play Store)
-        verificarPrivacidadYPermisos()
-
-        // 3. Vincular los elementos visuales
+        // 2. Vincular los elementos visuales
         tvEstadoTeclado = findViewById(R.id.tvEstadoTeclado)
         btnActivarTeclado = findViewById(R.id.btnActivarTeclado)
         val etNumeroPrincipal = findViewById<EditText>(R.id.etNumeroPrincipal)
@@ -51,7 +60,7 @@ class MainActivity : AppCompatActivity() {
         val rbExtraGrande = findViewById<RadioButton>(R.id.rbExtraGrande)
         val btnGuardar = findViewById<Button>(R.id.btnGuardar)
 
-        // 4. Cargar configuración guardada
+        // 3. Cargar configuración guardada
         etNumeroPrincipal.setText(gestorConfig.obtenerNumeroPrincipal())
         etNumeroRespaldo.setText(gestorConfig.obtenerNumeroRespaldo())
 
@@ -61,18 +70,28 @@ class MainActivity : AppCompatActivity() {
             else -> rbNormal.isChecked = true
         }
 
-        // 5. Acción del Botón Inteligente de Activación
+        // 4. Acción del Botón Inteligente de Activación
         btnActivarTeclado.setOnClickListener {
             manejarFlujoActivacionTeclado()
         }
 
-        // 6. Acción del Botón Guardar Configuración
+        // 5. Acción del Botón Guardar Configuración (con validación estricta de teléfonos)
         btnGuardar.setOnClickListener {
             val numeroPrincipal = etNumeroPrincipal.text.toString().trim()
             val numeroRespaldo = etNumeroRespaldo.text.toString().trim()
 
             if (numeroPrincipal.isEmpty()) {
                 etNumeroPrincipal.error = "Debe ingresar un número principal para las alertas"
+                return@setOnClickListener
+            }
+
+            if (!esTelefonoValido(numeroPrincipal)) {
+                etNumeroPrincipal.error = "Ingrese un número de teléfono válido (7 a 15 dígitos, sin letras)"
+                return@setOnClickListener
+            }
+
+            if (numeroRespaldo.isNotEmpty() && !esTelefonoValido(numeroRespaldo)) {
+                etNumeroRespaldo.error = "Ingrese un número de respaldo válido (7 a 15 dígitos, sin letras)"
                 return@setOnClickListener
             }
 
@@ -86,25 +105,88 @@ class MainActivity : AppCompatActivity() {
             gestorConfig.guardarNumeroRespaldo(numeroRespaldo)
             gestorConfig.guardarTamanoTeclado(tamanoSeleccionado)
 
-            val vistaRaiz = findViewById<android.view.View>(android.R.id.content)
-            com.google.android.material.snackbar.Snackbar.make(vistaRaiz, "✅ Configuración guardada exitosamente", com.google.android.material.snackbar.Snackbar.LENGTH_LONG)
+            com.google.android.material.snackbar.Snackbar.make(
+                vistaRaiz,
+                "✅ Configuración guardada exitosamente",
+                com.google.android.material.snackbar.Snackbar.LENGTH_LONG
+            )
                 .setBackgroundTint(Color.parseColor("#2E7D32"))
                 .setTextColor(Color.WHITE)
                 .show()
         }
+
+        // 6. Control de acceso local antes de mostrar configuración y permisos
+        solicitarAutenticacionLocal()
+    }
+
+    // --- CONTROL DE ACCESO LOCAL (BIOMÉTRICO / PIN DEL DISPOSITIVO) ---
+
+    private fun solicitarAutenticacionLocal() {
+        val autenticadores = BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+        val biometricManager = BiometricManager.from(this)
+        if (biometricManager.canAuthenticate(autenticadores) != BiometricManager.BIOMETRIC_SUCCESS) {
+            // Si el dispositivo no tiene bloqueo de pantalla configurado, habilitamos el acceso
+            desbloquearInterfaz()
+            return
+        }
+
+        val executor = ContextCompat.getMainExecutor(this)
+        val biometricPrompt = BiometricPrompt(
+            this,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    super.onAuthenticationSucceeded(result)
+                    desbloquearInterfaz()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    super.onAuthenticationError(errorCode, errString)
+                    // Si el usuario cancela o falla la autenticación, cerramos la configuración
+                    finish()
+                }
+            }
+        )
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Acceso a Teclado Seguro")
+            .setSubtitle("Autentíquese para ver o modificar los contactos de emergencia")
+            .setAllowedAuthenticators(autenticadores)
+            .build()
+
+        biometricPrompt.authenticate(promptInfo)
+    }
+
+    private fun desbloquearInterfaz() {
+        estaAutenticado = true
+        vistaRaiz.visibility = View.VISIBLE
+        verificarPrivacidadYPermisos()
+        actualizarEstadoVisualTeclado()
+    }
+
+    // --- VALIDACIÓN ESTRICTA DE NÚMEROS TELEFÓNICOS ---
+
+    private fun esTelefonoValido(numero: String): Boolean {
+        if (!REGEX_TELEFONO_ESTRICTA.matches(numero)) return false
+        if (!Patterns.PHONE.matcher(numero).matches()) return false
+        val cantidadDigitos = numero.count { it.isDigit() }
+        return cantidadDigitos in 7..15
     }
 
     // Se ejecuta cada vez que el usuario vuelve a la app desde otra pantalla
     override fun onResume() {
         super.onResume()
-        actualizarEstadoVisualTeclado()
+        if (estaAutenticado) {
+            actualizarEstadoVisualTeclado()
+        }
     }
 
-    // NUEVO: Se ejecuta cada vez que la app pierde o recupera el foco de la pantalla
-    // (Por ejemplo, al cerrarse el cuadro emergente del sistema para elegir teclado)
+    // Se ejecuta cada vez que la app pierde o recupera el foco de la pantalla
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
+        if (hasFocus && estaAutenticado) {
             actualizarEstadoVisualTeclado()
         }
     }
@@ -130,25 +212,22 @@ class MainActivity : AppCompatActivity() {
 
         // 3. Actualizamos los colores y textos según el estado
         if (estaSeleccionado) {
-            // ESTADO 3: Todo listo
             tvEstadoTeclado.text = "✅ Teclado Seguro está ACTIVO"
-            tvEstadoTeclado.setTextColor(Color.parseColor("#00E676")) // Verde
+            tvEstadoTeclado.setTextColor(Color.parseColor("#00E676"))
             btnActivarTeclado.text = "TECLADO CONFIGURADO"
-            btnActivarTeclado.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#2A3B52")) // Botón gris oscuro
+            btnActivarTeclado.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#2A3B52"))
             btnActivarTeclado.setTextColor(Color.parseColor("#8AA2B9"))
-            btnActivarTeclado.isEnabled = false // Apagamos el botón
+            btnActivarTeclado.isEnabled = false
         } else if (estaHabilitado) {
-            // ESTADO 2: Habilitado pero falta seleccionar
             tvEstadoTeclado.text = "⚠️ Teclado habilitado, falta seleccionar"
-            tvEstadoTeclado.setTextColor(Color.parseColor("#FFCA28")) // Amarillo
+            tvEstadoTeclado.setTextColor(Color.parseColor("#FFCA28"))
             btnActivarTeclado.text = "2. SELECCIONAR TECLADO"
             btnActivarTeclado.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#00E676"))
             btnActivarTeclado.setTextColor(Color.parseColor("#06111C"))
             btnActivarTeclado.isEnabled = true
         } else {
-            // ESTADO 1: Apagado totalmente
             tvEstadoTeclado.text = "⚠️ El teclado no está activado"
-            tvEstadoTeclado.setTextColor(Color.parseColor("#FF5252")) // Rojo
+            tvEstadoTeclado.setTextColor(Color.parseColor("#FF5252"))
             btnActivarTeclado.text = "1. HABILITAR TECLADO"
             btnActivarTeclado.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#00E676"))
             btnActivarTeclado.setTextColor(Color.parseColor("#06111C"))
@@ -169,11 +248,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (!estaHabilitado) {
-            // Si no está habilitado, llevamos al usuario a la pantalla de ajustes de Android
             val intent = Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
             startActivity(intent)
         } else {
-            // Si ya está habilitado, mostramos el cuadro nativo para elegir el teclado
             imm.showInputMethodPicker()
         }
     }

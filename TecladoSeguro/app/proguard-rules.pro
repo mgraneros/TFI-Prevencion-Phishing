@@ -9,3 +9,10 @@
     public static int d(...);
     public static int i(...);
 }
+
+# Evita error de R8 por anotaciones opcionales en librerías de cifrado
+-dontwarn javax.annotation.**
+
+# Protege SQLCipher frente a la ofuscación en release
+-keep class net.sqlcipher.** { *; }
+-keep class net.sqlcipher.database.** { *; }

@@ -44,6 +44,16 @@ class ServicioTeclado : InputMethodService() {
     // Bandera para mantener fija la alerta si hay una llamada sospechosa en curso
     private var alertaVishingActiva = false
 
+    // Excepción temporal (2 minutos) para pagos legítimos en navegadores o apps de servicios
+    private var paqueteExcepcionTemporal: String? = null
+    private var finExcepcionTemporalMs: Long = 0L
+    private var tareaFinExcepcion: Runnable? = null
+    private val DURACION_EXCEPCION_MS = 120_000L
+
+    // Handler reutilizable para debounce del motor DLP (evita evaluar en cada tecla y mejora la fluidez)
+    private val handlerUi = android.os.Handler(android.os.Looper.getMainLooper())
+    private var tareaEvaluacionDlp: Runnable? = null
+
     // Apps de acceso remoto (riesgo crítico en llamada)
     private val appsAccesoRemoto = setOf(
         "com.anydesk.anydeskandroid",
@@ -107,10 +117,61 @@ class ServicioTeclado : InputMethodService() {
         tamanoActualAplicado = gestorConfig.obtenerTamanoTeclado()
     }
 
-    // Limpia explícitamente los buffers en memoria
+    // Programa la evaluación DLP con debounce de 220 ms para no frenar el tipeo rápido
+    private fun programarEvaluacionDlp() {
+        tareaEvaluacionDlp?.let { handlerUi.removeCallbacks(it) }
+        val textoSnapshot = palabraActual.toString()
+        val tarea = Runnable { evaluarTextoEscrito(textoSnapshot) }
+        tareaEvaluacionDlp = tarea
+        handlerUi.postDelayed(tarea, 220L)
+    }
+
+    // Limpia explícitamente los buffers en memoria y cancela evaluaciones pendientes
     private fun limpiarBuffersMemoria() {
+        tareaEvaluacionDlp?.let { handlerUi.removeCallbacks(it) }
+        tareaEvaluacionDlp = null
         palabraActual.setLength(0)
         ultimoHashTextoPegado = 0
+    }
+
+    // Verifica si la app actual tiene activa la excepción temporal de pago (nunca válida durante una llamada)
+    private fun estaEnExcepcionTemporal(packageName: String?): Boolean {
+        if (alertaVishingActiva || packageName.isNullOrEmpty()) return false
+        return packageName == paqueteExcepcionTemporal && System.currentTimeMillis() < finExcepcionTemporalMs
+    }
+
+    // Activa 2 minutos de excepción para la app actual
+    private fun activarExcepcionTemporal(packageName: String) {
+        tareaFinExcepcion?.let { handlerUi.removeCallbacks(it) }
+        paqueteExcepcionTemporal = packageName
+        finExcepcionTemporalMs = System.currentTimeMillis() + DURACION_EXCEPCION_MS
+
+        if (::barraAlertaDlp.isInitialized) {
+            barraAlertaDlp.setBackgroundColor(Color.parseColor("#1565C0")) // Azul modo pago
+            barraAlertaDlp.text = "🔓 Modo pago activo (2 min) — Tocá para reactivar"
+            barraAlertaDlp.visibility = View.VISIBLE
+            barraAlertaDlp.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+
+        val tarea = Runnable { desactivarExcepcionTemporal() }
+        tareaFinExcepcion = tarea
+        handlerUi.postDelayed(tarea, DURACION_EXCEPCION_MS)
+    }
+
+    // Desactiva la excepción temporal y restaura la protección normal
+    private fun desactivarExcepcionTemporal() {
+        tareaFinExcepcion?.let { handlerUi.removeCallbacks(it) }
+        tareaFinExcepcion = null
+        paqueteExcepcionTemporal = null
+        finExcepcionTemporalMs = 0L
+
+        if (::barraAlertaDlp.isInitialized) {
+            if (alertaVishingActiva) {
+                verificarRiesgoVishing(currentInputEditorInfo?.packageName)
+            } else {
+                barraAlertaDlp.visibility = View.GONE
+            }
+        }
     }
 
     // Detecta si el campo de entrada actual es una contraseña (texto, web o PIN numérico)
@@ -179,7 +240,13 @@ class ServicioTeclado : InputMethodService() {
             }
         } else {
             alertaVishingActiva = false
-            barraAlertaDlp.visibility = View.GONE
+            if (estaEnExcepcionTemporal(packageName)) {
+                barraAlertaDlp.setBackgroundColor(Color.parseColor("#1565C0"))
+                barraAlertaDlp.text = "🔓 Modo pago activo (2 min) — Tocá para reactivar"
+                barraAlertaDlp.visibility = View.VISIBLE
+            } else {
+                barraAlertaDlp.visibility = View.GONE
+            }
         }
     }
 
@@ -219,7 +286,7 @@ class ServicioTeclado : InputMethodService() {
                         if (palabraActual.length > 150) {
                             palabraActual.delete(0, palabraActual.length - 150)
                         }
-                        evaluarTextoEscrito(palabraActual.toString())
+                        programarEvaluacionDlp()
                     }
 
                     if (isCaps && !isCapsLocked) {
@@ -286,7 +353,7 @@ class ServicioTeclado : InputMethodService() {
         super.onWindowHidden()
     }
 
-    // Resincroniza el buffer al mover el cursor/borrar y detecta texto pegado (ej. CBU o tarjeta)
+    // Resincroniza el buffer al mover el cursor/borrar y detecta texto pegado sin frenar el tipeo normal
     override fun onUpdateSelection(
         oldSelStart: Int,
         oldSelEnd: Int,
@@ -299,15 +366,19 @@ class ServicioTeclado : InputMethodService() {
 
         if (esContrasenaActiva) return
 
+        val saltoCaracteres = newSelStart - oldSelStart
+        val esTipeoNormal = (saltoCaracteres == 1 || saltoCaracteres == -1) && newSelStart == newSelEnd
+        // Si es tipeo o borrado normal de 1 carácter, evitamos llamadas IPC innecesarias
+        if (esTipeoNormal) return
+
         val textoAntes = currentInputConnection?.getTextBeforeCursor(100, 0)?.toString() ?: ""
         val textoDespues = currentInputConnection?.getTextAfterCursor(100, 0)?.toString() ?: ""
         val textoCompleto = textoAntes + textoDespues
 
-        // Resincronizar palabraActual con el contenido real del campo si el cursor se movió o se borró texto
         palabraActual.setLength(0)
         palabraActual.append(textoCompleto.takeLast(150))
 
-        val saltoCaracteres = newSelStart - oldSelStart
+        // Si se pegó texto (salto > 1), evaluamos de inmediato sin esperar debounce
         if (saltoCaracteres > 1 && newSelStart == newSelEnd && oldSelStart >= 0) {
             val hashActual = textoCompleto.hashCode()
             if (textoCompleto.isNotBlank() && hashActual != ultimoHashTextoPegado) {
@@ -321,9 +392,9 @@ class ServicioTeclado : InputMethodService() {
         // Nunca evaluar ni retener contenido en campos de contraseña
         if (esContrasenaActiva) return
 
-        // Si está operando en una app financiera legítima y NO hay llamada de Vishing, permitimos operar con normalidad
+        // Si está operando en una app financiera legítima o en modo pago temporal y NO hay llamada de Vishing, permitimos operar
         val paqueteActual = currentInputEditorInfo?.packageName
-        if (esAppFinancieraLegitima(paqueteActual) && !alertaVishingActiva) {
+        if ((esAppFinancieraLegitima(paqueteActual) || estaEnExcepcionTemporal(paqueteActual)) && !alertaVishingActiva) {
             return
         }
 
@@ -344,19 +415,23 @@ class ServicioTeclado : InputMethodService() {
                 }
 
                 barraAlertaDlp.setBackgroundColor(Color.parseColor("#D32F2F")) // Rojo alerta DLP
-                barraAlertaDlp.text = "⚠️ BLOQUEADO: $riesgoDetectado SENSIBLE"
+                barraAlertaDlp.text = if (!alertaVishingActiva && esDatoSensible) {
+                    "⚠️ BLOQUEADO: $riesgoDetectado — Tocá para permitir 2 min"
+                } else {
+                    "⚠️ BLOQUEADO: $riesgoDetectado SENSIBLE"
+                }
                 barraAlertaDlp.visibility = View.VISIBLE
 
                 barraAlertaDlp.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 palabraActual.setLength(0)
 
-                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                handlerUi.postDelayed({
                     if (alertaVishingActiva) {
                         verificarRiesgoVishing(currentInputEditorInfo?.packageName)
-                    } else {
+                    } else if (!estaEnExcepcionTemporal(currentInputEditorInfo?.packageName)) {
                         barraAlertaDlp.visibility = View.GONE
                     }
-                }, 3000)
+                }, 5000)
             }
         }
     }
@@ -366,6 +441,17 @@ class ServicioTeclado : InputMethodService() {
 
         barraAlertaDlp = vista.findViewById(R.id.barraAlertaDlp)
         indicadorCapsLock = vista.findViewById(R.id.indicadorCapsLock)
+
+        // Al tocar la barra de alerta (sin llamada activa), alterna el modo pago temporal de 2 minutos
+        barraAlertaDlp.setOnClickListener {
+            if (alertaVishingActiva) return@setOnClickListener
+            val paqueteActual = currentInputEditorInfo?.packageName ?: return@setOnClickListener
+            if (estaEnExcepcionTemporal(paqueteActual)) {
+                desactivarExcepcionTemporal()
+            } else {
+                activarExcepcionTemporal(paqueteActual)
+            }
+        }
 
         // Fila 0: Números fijos superiores
         val botonesNumerosIds = listOf(
@@ -386,7 +472,7 @@ class ServicioTeclado : InputMethodService() {
                     if (palabraActual.length > 150) {
                         palabraActual.delete(0, palabraActual.length - 150)
                     }
-                    evaluarTextoEscrito(palabraActual.toString())
+                    programarEvaluacionDlp()
                 }
             }
         }
@@ -413,7 +499,7 @@ class ServicioTeclado : InputMethodService() {
                     if (palabraActual.length > 150) {
                         palabraActual.delete(0, palabraActual.length - 150)
                     }
-                    evaluarTextoEscrito(palabraActual.toString())
+                    programarEvaluacionDlp()
                 }
 
                 if (!isNumericMode && isCaps && !isCapsLocked) {
@@ -445,7 +531,7 @@ class ServicioTeclado : InputMethodService() {
             currentInputConnection?.commitText(",", 1)
             if (!esContrasenaActiva) {
                 palabraActual.append(",")
-                evaluarTextoEscrito(palabraActual.toString())
+                programarEvaluacionDlp()
             }
         }
 
@@ -455,7 +541,7 @@ class ServicioTeclado : InputMethodService() {
             currentInputConnection?.commitText(".", 1)
             if (!esContrasenaActiva) {
                 palabraActual.append(".")
-                evaluarTextoEscrito(palabraActual.toString())
+                programarEvaluacionDlp()
             }
         }
 
@@ -468,7 +554,7 @@ class ServicioTeclado : InputMethodService() {
                 if (palabraActual.length > 150) {
                     palabraActual.delete(0, palabraActual.length - 150)
                 }
-                evaluarTextoEscrito(palabraActual.toString())
+                programarEvaluacionDlp()
             }
         }
 
@@ -485,7 +571,7 @@ class ServicioTeclado : InputMethodService() {
                     if (palabraActual.isNotEmpty()) {
                         palabraActual.deleteCharAt(palabraActual.length - 1)
                     }
-                    handlerBorrado.postDelayed(this, 100)
+                    handlerBorrado.postDelayed(this, 55)
                 }
             }
         }

@@ -385,5 +385,51 @@ Pruebas Pentest:
 - Se publicó la actualización 7 (1.6) en Prueba Interna de Google Play Console con notas de versión actualizadas.
 - Se sincronizaron los cambios con el repositorio en GitHub.
 
+Fase 17:
+
+Proyecto: Teclado Seguro (TFI — Prevención de Phishing)
+
+Versión desplegada: 1.7 (versionCode = 8)
+
+Estado general: Remediaciones de pentest completadas (Pruebas 10, 11 y 12), mejoras de UX integradas y actualización subida a Google Play Console.
+
+1. Cierre de Remediaciones de Seguridad (Pentest)
+Prueba 10 — Persistencia segura de base de datos (AppDatabase.kt, backup_rules.xml, data_extraction_rules.xml):
+
+Se verificó la compilación exitosa con cifrado de Room mediante SQLCipher (libsqlcipher.so) y clave aleatoria de 256 bits protegida en EncryptedSharedPreferences / Android Keystore.
+
+Se eliminó .allowMainThreadQueries() y se excluyeron la base de datos y las preferencias cifradas de los respaldos automáticos.
+
+Prueba 11 — Auditoría estática del motor DLP (MotorDlp.kt):
+
+Se amplió REGEX_BLOQUE_NUMEROS y la limpieza de dígitos para bloquear evasiones con separadores alternativos (puntos y barras) manteniendo clases disjuntas anti-ReDoS.
+
+Se agregó normalización de tildes/diacríticos (Normalizer.Form.NFD) para cubrir variantes acentuadas en palabras clave de ingeniería social.
+
+Se eliminaron las reglas de prueba en producción ("424242" y secuencias de '1'), dejando exclusivamente la validación matemática de Luhn.
+
+Prueba 12 — Control de acceso y validación de entradas (MainActivity.kt, app/build.gradle.kts):
+
+Se integró androidx.biometric:biometric:1.1.0 para exigir autenticación local (BiometricPrompt con biometría o PIN/patrón del dispositivo) al abrir la configuración, ocultando la interfaz y cerrando la actividad si se cancela.
+
+Se implementó validación estricta de números telefónicos (REGEX_TELEFONO_ESTRICTA, Patterns.PHONE y longitud real de 7 a 15 dígitos) para los contactos de emergencia principal y de respaldo.
+
+2. Mejoras de Experiencia de Usuario (ServicioTeclado.kt)
+Fluidez y velocidad de escritura: Se implementó debounce de 220 ms en la evaluación DLP, se evitaron llamadas IPC innecesarias en onUpdateSelection durante el tipeo normal y se aceleró el borrado continuo (55 ms).
+
+Modo Pago Temporal (2 minutos): Se habilitó la interacción con la barra de alerta para pausar temporalmente el bloqueo DLP en la app actual (ej. navegadores en páginas de pago de servicios), manteniendo la restricción activa y sin excepción cuando hay una llamada en curso (anti-vishing).
+
+3. Compilación, Despliegue y QA
+Se actualizó el versionado en app/build.gradle.kts a versionCode = 8 / versionName = "1.7".
+
+Se resolvieron las reglas de ofuscación de R8 en app/proguard-rules.pro (-dontwarn javax.annotation.** y protección de clases de net.sqlcipher.**).
+
+Se generó el paquete firmado app-release.aab y se subió a Google Play Console con las notas de la versión 1.7.
+
+Se redactó la guía de 8 pruebas funcionales (QA) en formato WhatsApp para la validación del equipo.
+
+
+
+
 
 
