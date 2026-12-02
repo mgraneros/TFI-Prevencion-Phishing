@@ -394,6 +394,10 @@ Versión desplegada: 1.7 (versionCode = 8)
 Estado general: Remediaciones de pentest completadas (Pruebas 10, 11 y 12), mejoras de UX integradas y actualización subida a Google Play Console.
 
 1. Cierre de Remediaciones de Seguridad (Pentest)
+
+Pruebas 07, 08, 08-B y 09:
+
+Se completaron las remediaciones técnicas correspondientes a cada hallazgo del pentest, validando la compilación limpia (BUILD SUCCESSFUL) y dejando documentadas las evidencias de cierre de cada prueba.
 Prueba 10 — Persistencia segura de base de datos (AppDatabase.kt, backup_rules.xml, data_extraction_rules.xml):
 
 Se verificó la compilación exitosa con cifrado de Room mediante SQLCipher (libsqlcipher.so) y clave aleatoria de 256 bits protegida en EncryptedSharedPreferences / Android Keystore.
